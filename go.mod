@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/pborman/uuid v1.2.1
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/crypto v0.56.0
+	golang.org/x/crypto v0.60.0
 )
 
 require (
