@@ -26,6 +26,6 @@
   "overrides": {
     "@trickfilm400/rollup-plugin-off-main-thread": "^4.0.0",
     "glob": "^15.0.10",
-    "minimatch": "^11.0.22"
+    "minimatch": "^11.0.31"
   }
 }
