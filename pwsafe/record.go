@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"golang.org/x/crypto/twofish"
 )
 
 const (
@@ -42,29 +40,36 @@ const (
 
 // Record The primary type for password DB entries
 type Record struct {
-	AccessTime             time.Time // 0x09
-	Autotype               string    // 0x0e
-	CreateTime             time.Time // 0x07
-	DoubleClickAction      [2]byte   // 0x13
-	Email                  string    // 0x14
-	Group                  string    // 0x02
-	ModTime                time.Time // 0x0c
-	Notes                  string    // 0x05
-	OwnSymbolsForPassword  string    // 0x16
-	Password               string    // 0x06
-	PasswordExpiry         time.Time // 0x0a
-	PasswordExpiryInterval uint32    // 0x11
-	PasswordHistory        string    // 0x0f
-	PasswordModTime        string    // 0x08
-	PasswordPolicy         string    // 0x10
-	PasswordPolicyName     string    // 0x18
-	ProtectedEntry         byte      // 0x15
-	RunCommand             string    // 0x12
-	ShiftDoubleClickAction [2]byte   // 0x17
-	Title                  string    // 0x03
-	Username               string    // 0x04
-	URL                    string    // 0x0d
-	UUID                   [16]byte  // 0x01
+	AccessTime             time.Time      // 0x09
+	Autotype               string         // 0x0e
+	CreateTime             time.Time      // 0x07
+	DoubleClickAction      [2]byte        // 0x13
+	Email                  string         // 0x14
+	Group                  string         // 0x02
+	ModTime                time.Time      // 0x0c
+	Notes                  string         // 0x05
+	OwnSymbolsForPassword  string         // 0x16
+	Password               string         // 0x06
+	PasswordExpiry         time.Time      // 0x0a
+	PasswordExpiryInterval uint32         // 0x11
+	PasswordHistory        string         // 0x0f
+	PasswordModTime        string         // 0x08
+	PasswordPolicy         string         // 0x10
+	PasswordPolicyName     string         // 0x18
+	ProtectedEntry         byte           // 0x15
+	RunCommand             string         // 0x12
+	ShiftDoubleClickAction [2]byte        // 0x17
+	Title                  string         // 0x03
+	UnknownFields          []UnknownField `json:"-"`
+	Username               string         // 0x04
+	URL                    string         // 0x0d
+	UUID                   [16]byte       // 0x01
+}
+
+// Clone returns a copy of the record with deep-cloned UnknownFields.
+func (r Record) Clone() Record {
+	r.UnknownFields = cloneUnknownFields(r.UnknownFields)
+	return r
 }
 
 // Equal compares two records returning true optionally skipping create/access times and UUID.
@@ -82,10 +87,10 @@ func (r Record) Equal(otherRecord Record, skipTimes bool) (bool, error) {
 		return false, fmt.Errorf("records don't match, Group: %v != %v", r.Group, otherRecord.Group)
 	}
 	if r.Notes != otherRecord.Notes {
-		return false, fmt.Errorf("records don't match, Notes: %v != %v", r.Notes, otherRecord.Notes)
+		return false, errors.New("records don't match, Notes differ")
 	}
 	if r.Password != otherRecord.Password {
-		return false, fmt.Errorf("records don't match, Password: %v != %v", r.Password, otherRecord.Password)
+		return false, errors.New("records don't match, Password differs")
 	}
 	if !r.PasswordExpiry.Equal(otherRecord.PasswordExpiry) {
 		return false, fmt.Errorf("records don't match, PasswordExpiry: %v != %v", r.PasswordExpiry, otherRecord.PasswordExpiry)
@@ -94,7 +99,7 @@ func (r Record) Equal(otherRecord Record, skipTimes bool) (bool, error) {
 		return false, fmt.Errorf("records don't match, PasswordExpiryInterval: %v != %v", r.PasswordExpiryInterval, otherRecord.PasswordExpiryInterval)
 	}
 	if r.PasswordHistory != otherRecord.PasswordHistory {
-		return false, fmt.Errorf("records don't match, PasswordHistory: %v != %v", r.PasswordHistory, otherRecord.PasswordHistory)
+		return false, errors.New("records don't match, PasswordHistory differs")
 	}
 	if r.PasswordModTime != otherRecord.PasswordModTime {
 		return false, fmt.Errorf("records don't match, PasswordModTime: %v != %v", r.PasswordModTime, otherRecord.PasswordModTime)
@@ -124,7 +129,10 @@ func (r Record) Equal(otherRecord Record, skipTimes bool) (bool, error) {
 		return false, fmt.Errorf("records don't match, URL: %v != %v", r.URL, otherRecord.URL)
 	}
 	if r.OwnSymbolsForPassword != otherRecord.OwnSymbolsForPassword {
-		return false, fmt.Errorf("records don't match, OwnSymbolsForPassword: %v != %v", r.OwnSymbolsForPassword, otherRecord.OwnSymbolsForPassword)
+		return false, errors.New("records don't match, OwnSymbolsForPassword differs")
+	}
+	if !unknownFieldsEqual(r.UnknownFields, otherRecord.UnknownFields) {
+		return false, errors.New("records don't match, UnknownFields differ")
 	}
 
 	if !skipTimes {
@@ -164,14 +172,26 @@ func (r *Record) setField(id byte, data []byte) error {
 	case recordPassword:
 		r.Password = string(data)
 	case recordCreateTime:
+		if len(data) != 4 {
+			return fmt.Errorf("invalid length for CreateTime: %d", len(data))
+		}
 		r.CreateTime = time.Unix(int64(binary.LittleEndian.Uint32(data)), 0)
 	case recordPasswordModTime:
 		r.PasswordModTime = string(data)
 	case recordAccessTime:
+		if len(data) != 4 {
+			return fmt.Errorf("invalid length for AccessTime: %d", len(data))
+		}
 		r.AccessTime = time.Unix(int64(binary.LittleEndian.Uint32(data)), 0)
 	case recordPasswordExpiry:
+		if len(data) != 4 {
+			return fmt.Errorf("invalid length for PasswordExpiry: %d", len(data))
+		}
 		r.PasswordExpiry = time.Unix(int64(binary.LittleEndian.Uint32(data)), 0)
 	case recordModTime:
+		if len(data) != 4 {
+			return fmt.Errorf("invalid length for ModTime: %d", len(data))
+		}
 		r.ModTime = time.Unix(int64(binary.LittleEndian.Uint32(data)), 0)
 	case recordURL:
 		r.URL = string(data)
@@ -215,81 +235,172 @@ func (r *Record) setField(id byte, data []byte) error {
 	case recordPasswordPolicyName:
 		r.PasswordPolicyName = string(data)
 	default:
-		return fmt.Errorf("encountered unknown Record Field type - %v", id)
+		r.UnknownFields = append(r.UnknownFields, UnknownField{
+			Type: id,
+			Data: bytes.Clone(data),
+		})
 	}
 	return nil
 }
 
-// marshal returns the binary format for the record and the values used for hmac calculations
-func (r *Record) marshal() ([]byte, []byte, error) {
-	var recordBuf bytes.Buffer
-	var hmacBuf bytes.Buffer
+func isKnownRecordField(id byte) bool {
+	switch id {
+	case recordUUID, recordGroup, recordTitle, recordUsername, recordNotes,
+		recordPassword, recordCreateTime, recordPasswordModTime, recordAccessTime,
+		recordPasswordExpiry, recordModTime, recordURL, recordAutotype,
+		recordPasswordHistory, recordPasswordPolicy, recordPasswordExpiryInterval,
+		recordRunCommand, recordDoubleClickAction, recordEmail, recordProtectedEntry,
+		recordOwnSymbolsForPassword, recordShiftDoubleClickAction,
+		recordPasswordPolicyName, recordEndOfEntry:
+		return true
+	default:
+		return false
+	}
+}
 
-	// Helper to append a field
-	appendField := func(id byte, data any) {
-		size := binary.Size(data)
-		if size <= 0 {
+func (r *Record) marshaledSizes() (recordSize, hmacSize int) {
+	addBytes := func(n int) {
+		if n == 0 {
 			return
 		}
-		// Write to HMAC buffer
-		binary.Write(&hmacBuf, binary.LittleEndian, data)
-
-		// Write length
-		binary.Write(&recordBuf, binary.LittleEndian, uint32(size))
-		// Write ID
-		recordBuf.WriteByte(id)
-		// Write Data
-		binary.Write(&recordBuf, binary.LittleEndian, data)
-
-		// Write Padding
-		usedBlockSpace := (size + 5) % twofish.BlockSize
-		if usedBlockSpace != 0 {
-			recordBuf.Write(pseudoRandomBytes(twofish.BlockSize - usedBlockSpace))
-		}
+		recordSize += encodedFieldSize(n)
+		hmacSize += n
 	}
 
-	appendField(recordUUID, r.UUID[:])
-	appendField(recordGroup, []byte(r.Group))
-	appendField(recordTitle, []byte(r.Title))
-	appendField(recordUsername, []byte(r.Username))
-	appendField(recordNotes, []byte(r.Notes))
-	appendField(recordPassword, []byte(r.Password))
+	addBytes(len(r.UUID))
+	addBytes(len(r.Group))
+	addBytes(len(r.Title))
+	addBytes(len(r.Username))
+	addBytes(len(r.Notes))
+	addBytes(len(r.Password))
 	if !r.CreateTime.IsZero() {
-		appendField(recordCreateTime, uint32(r.CreateTime.Unix()))
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
 	}
-	appendField(recordPasswordModTime, []byte(r.PasswordModTime))
+	addBytes(len(r.PasswordModTime))
 	if !r.AccessTime.IsZero() {
-		appendField(recordAccessTime, uint32(r.AccessTime.Unix()))
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
 	}
 	if !r.PasswordExpiry.IsZero() {
-		appendField(recordPasswordExpiry, uint32(r.PasswordExpiry.Unix()))
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
 	}
 	if !r.ModTime.IsZero() {
-		appendField(recordModTime, uint32(r.ModTime.Unix()))
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
 	}
-	appendField(recordURL, []byte(r.URL))
-	appendField(recordAutotype, []byte(r.Autotype))
-	appendField(recordPasswordHistory, []byte(r.PasswordHistory))
-	appendField(recordPasswordPolicy, []byte(r.PasswordPolicy))
+	addBytes(len(r.URL))
+	addBytes(len(r.Autotype))
+	addBytes(len(r.PasswordHistory))
+	addBytes(len(r.PasswordPolicy))
 	if r.PasswordExpiryInterval > 0 && r.PasswordExpiryInterval <= PasswordExpiryIntervalMax {
-		appendField(recordPasswordExpiryInterval, r.PasswordExpiryInterval)
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
+	}
+	addBytes(len(r.RunCommand))
+	addBytes(len(r.DoubleClickAction))
+	addBytes(len(r.Email))
+	if r.ProtectedEntry != 0 {
+		recordSize += encodedFieldSize(1)
+		hmacSize++
+	}
+	addBytes(len(r.OwnSymbolsForPassword))
+	addBytes(len(r.ShiftDoubleClickAction))
+	addBytes(len(r.PasswordPolicyName))
+	for _, field := range r.UnknownFields {
+		recordSize += encodedFieldSize(len(field.Data))
+		hmacSize += len(field.Data)
+	}
+	// End of entry
+	recordSize += encodedFieldSize(0)
+	return recordSize, hmacSize
+}
+
+// marshal returns the binary format for the record and the values used for hmac calculations
+func (r *Record) marshal() ([]byte, []byte, error) {
+	recSize, hmacSize := r.marshaledSizes()
+	recordBuf := bytes.NewBuffer(make([]byte, 0, recSize))
+	hmacBuf := bytes.NewBuffer(make([]byte, 0, hmacSize))
+	ok := false
+	defer func() {
+		if !ok {
+			clear(recordBuf.Bytes())
+			clear(hmacBuf.Bytes())
+		}
+	}()
+
+	var writeErr error
+	writeBytes := func(id byte, data []byte) {
+		if writeErr != nil {
+			return
+		}
+		writeErr = writeBytesField(recordBuf, hmacBuf, id, data)
+	}
+	writeUint32 := func(id byte, val uint32) {
+		if writeErr != nil {
+			return
+		}
+		writeErr = writeUint32Field(recordBuf, hmacBuf, id, val)
+	}
+
+	writeBytes(recordUUID, r.UUID[:])
+	writeBytes(recordGroup, []byte(r.Group))
+	writeBytes(recordTitle, []byte(r.Title))
+	writeBytes(recordUsername, []byte(r.Username))
+	writeBytes(recordNotes, []byte(r.Notes))
+	writeBytes(recordPassword, []byte(r.Password))
+	if !r.CreateTime.IsZero() {
+		writeUint32(recordCreateTime, uint32(r.CreateTime.Unix()))
+	}
+	writeBytes(recordPasswordModTime, []byte(r.PasswordModTime))
+	if !r.AccessTime.IsZero() {
+		writeUint32(recordAccessTime, uint32(r.AccessTime.Unix()))
+	}
+	if !r.PasswordExpiry.IsZero() {
+		writeUint32(recordPasswordExpiry, uint32(r.PasswordExpiry.Unix()))
+	}
+	if !r.ModTime.IsZero() {
+		writeUint32(recordModTime, uint32(r.ModTime.Unix()))
+	}
+	writeBytes(recordURL, []byte(r.URL))
+	writeBytes(recordAutotype, []byte(r.Autotype))
+	writeBytes(recordPasswordHistory, []byte(r.PasswordHistory))
+	writeBytes(recordPasswordPolicy, []byte(r.PasswordPolicy))
+	if r.PasswordExpiryInterval > 0 && r.PasswordExpiryInterval <= PasswordExpiryIntervalMax {
+		writeUint32(recordPasswordExpiryInterval, r.PasswordExpiryInterval)
 	} else if r.PasswordExpiryInterval > PasswordExpiryIntervalMax {
 		return nil, nil, fmt.Errorf("PasswordExpiryInterval %d exceeds maximum of %d", r.PasswordExpiryInterval, PasswordExpiryIntervalMax)
 	}
-	appendField(recordRunCommand, []byte(r.RunCommand))
-	appendField(recordDoubleClickAction, r.DoubleClickAction[:])
-	appendField(recordEmail, []byte(r.Email))
+	writeBytes(recordRunCommand, []byte(r.RunCommand))
+	writeBytes(recordDoubleClickAction, r.DoubleClickAction[:])
+	writeBytes(recordEmail, []byte(r.Email))
 	if r.ProtectedEntry != 0 {
-		appendField(recordProtectedEntry, []byte{r.ProtectedEntry})
+		writeBytes(recordProtectedEntry, []byte{r.ProtectedEntry})
 	}
-	appendField(recordOwnSymbolsForPassword, []byte(r.OwnSymbolsForPassword))
-	appendField(recordShiftDoubleClickAction, r.ShiftDoubleClickAction[:])
-	appendField(recordPasswordPolicyName, []byte(r.PasswordPolicyName))
+	writeBytes(recordOwnSymbolsForPassword, []byte(r.OwnSymbolsForPassword))
+	writeBytes(recordShiftDoubleClickAction, r.ShiftDoubleClickAction[:])
+	writeBytes(recordPasswordPolicyName, []byte(r.PasswordPolicyName))
+	if writeErr != nil {
+		return nil, nil, writeErr
+	}
+	for _, field := range r.UnknownFields {
+		if field.Type == recordEndOfEntry {
+			return nil, nil, fmt.Errorf("unknown record field cannot use end-of-entry type 0x%02x", field.Type)
+		}
+		if isKnownRecordField(field.Type) {
+			return nil, nil, fmt.Errorf("unknown record field cannot use known field type 0x%02x", field.Type)
+		}
+		if err := writeRawField(recordBuf, hmacBuf, field.Type, field.Data); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	// End of entry
-	recordBuf.Write([]byte{0, 0, 0, 0})
-	recordBuf.WriteByte(recordEndOfEntry)
-	recordBuf.Write(pseudoRandomBytes(twofish.BlockSize - 5))
+	if err := writeRawField(recordBuf, hmacBuf, recordEndOfEntry, nil); err != nil {
+		return nil, nil, err
+	}
 
+	ok = true
 	return recordBuf.Bytes(), hmacBuf.Bytes(), nil
 }

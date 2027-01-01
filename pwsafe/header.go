@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/pborman/uuid"
-	"golang.org/x/crypto/twofish"
 )
 
 // Header field constants
@@ -34,20 +33,21 @@ const (
 // header defines the fields in the V3 DB header
 // The field is the 1 byte hex value of the field type
 type header struct {
-	Description    string    // 0x0a
-	EmptyGroups    []string  // 0x11
-	Filters        string    // 0x0b
-	LastSave       time.Time // 0x04
-	LastSaveBy     []byte    // 0x06
-	LastSaveHost   []byte    // 0x08
-	LastSaveUser   []byte    // 0x07
-	Name           string    // 0x09
-	PasswordPolicy string    // 0x10
-	Preferences    string    // 0x02
-	RecentyUsed    string    // 0x0f
-	Tree           string    // 0x03
-	UUID           [16]byte  // 0x01
-	Version        [2]byte   // 0x00
+	Description    string         // 0x0a
+	EmptyGroups    []string       // 0x11
+	Filters        string         // 0x0b
+	LastSave       time.Time      // 0x04
+	LastSaveBy     []byte         // 0x06
+	LastSaveHost   []byte         // 0x08
+	LastSaveUser   []byte         // 0x07
+	Name           string         // 0x09
+	PasswordPolicy string         // 0x10
+	Preferences    string         // 0x02
+	RecentyUsed    string         // 0x0f
+	Tree           string         // 0x03
+	UnknownFields  []UnknownField `json:"-"`
+	UUID           [16]byte       // 0x01
+	Version        [2]byte        // 0x00
 }
 
 func newHeader(name string) header {
@@ -57,6 +57,16 @@ func newHeader(name string) header {
 		// Set the DB version
 		Version: [2]byte{0x0E, 0x03},
 	}
+}
+
+// Clone returns a deep copy of the header, cloning all slice fields.
+func (h header) Clone() header {
+	h.EmptyGroups = slices.Clone(h.EmptyGroups)
+	h.LastSaveBy = bytes.Clone(h.LastSaveBy)
+	h.LastSaveHost = bytes.Clone(h.LastSaveHost)
+	h.LastSaveUser = bytes.Clone(h.LastSaveUser)
+	h.UnknownFields = cloneUnknownFields(h.UnknownFields)
+	return h
 }
 
 func (h header) Equal(other header) (bool, error) {
@@ -83,6 +93,9 @@ func (h header) Equal(other header) (bool, error) {
 	}
 	if h.Tree != other.Tree {
 		return false, fmt.Errorf("tree fields not equal, %q != %q", h.Tree, other.Tree)
+	}
+	if !unknownFieldsEqual(h.UnknownFields, other.UnknownFields) {
+		return false, errors.New("unknownFields fields not equal")
 	}
 	if h.UUID != other.UUID {
 		return false, fmt.Errorf("UUID fields not equal, %v != %v", h.UUID, other.UUID)
@@ -112,13 +125,16 @@ func (h *header) setField(id byte, data []byte) error {
 	case headerTree:
 		h.Tree = string(data)
 	case headerLastSave:
+		if len(data) != 4 {
+			return fmt.Errorf("invalid length for LastSave: %d", len(data))
+		}
 		h.LastSave = time.Unix(int64(binary.LittleEndian.Uint32(data)), 0)
 	case headerLastSaveBy:
-		h.LastSaveBy = data
+		h.LastSaveBy = bytes.Clone(data)
 	case headerLastSaveUser:
-		h.LastSaveUser = data
+		h.LastSaveUser = bytes.Clone(data)
 	case headerLastSaveHost:
-		h.LastSaveHost = data
+		h.LastSaveHost = bytes.Clone(data)
 	case headerName:
 		h.Name = string(data)
 	case headerDescription:
@@ -132,99 +148,136 @@ func (h *header) setField(id byte, data []byte) error {
 	case headerEmptyGroups:
 		h.EmptyGroups = append(h.EmptyGroups, string(data))
 	default:
-		return fmt.Errorf("encountered unknown Header Field type - %v", id)
+		h.UnknownFields = append(h.UnknownFields, UnknownField{
+			Type: id,
+			Data: bytes.Clone(data),
+		})
 	}
 	return nil
 }
 
-// marshal returns the binary format for the header and the values used for hmac calculations
-func (h *header) marshal() ([]byte, []byte) {
-	var recordBuf bytes.Buffer
-	var hmacBuf bytes.Buffer
+func isKnownHeaderField(id byte) bool {
+	switch id {
+	case headerVersion, headerUUID, headerPreferences, headerTree,
+		headerLastSave, headerLastSaveBy, headerLastSaveUser, headerLastSaveHost,
+		headerName, headerDescription, headerFilters, headerRecentyUsed,
+		headerPasswordPolicy, headerEmptyGroups, headerEndOfEntry:
+		return true
+	default:
+		return false
+	}
+}
 
-	// Helper to append a field
-	appendField := func(id byte, data any) {
-		size := binary.Size(data)
-		if size <= 0 {
+func (h *header) marshaledSizes() (recordSize, hmacSize int) {
+	addBytes := func(n int) {
+		if n == 0 {
 			return
 		}
-		// Write to HMAC buffer
-		binary.Write(&hmacBuf, binary.LittleEndian, data)
+		recordSize += encodedFieldSize(n)
+		hmacSize += n
+	}
 
-		// Write length
-		binary.Write(&recordBuf, binary.LittleEndian, uint32(size))
-		// Write ID
-		recordBuf.WriteByte(id)
-		// Write Data
-		binary.Write(&recordBuf, binary.LittleEndian, data)
+	addBytes(len(h.Version))
+	addBytes(len(h.UUID))
+	addBytes(len(h.Preferences))
+	addBytes(len(h.Tree))
+	if !h.LastSave.IsZero() {
+		recordSize += encodedFieldSize(4)
+		hmacSize += 4
+	}
+	addBytes(len(h.LastSaveBy))
+	addBytes(len(h.LastSaveUser))
+	addBytes(len(h.LastSaveHost))
+	addBytes(len(h.Name))
+	addBytes(len(h.Description))
+	addBytes(len(h.Filters))
+	addBytes(len(h.RecentyUsed))
+	addBytes(len(h.PasswordPolicy))
+	for _, group := range h.EmptyGroups {
+		addBytes(len(group))
+	}
+	for _, field := range h.UnknownFields {
+		recordSize += encodedFieldSize(len(field.Data))
+		hmacSize += len(field.Data)
+	}
+	// End of entry
+	recordSize += encodedFieldSize(0)
+	return recordSize, hmacSize
+}
 
-		// Write Padding
-		usedBlockSpace := (size + 5) % twofish.BlockSize
-		if usedBlockSpace != 0 {
-			recordBuf.Write(pseudoRandomBytes(twofish.BlockSize - usedBlockSpace))
+// marshal returns the binary format for the header and the values used for hmac calculations
+func (h *header) marshal() ([]byte, []byte, error) {
+	recSize, hmacSize := h.marshaledSizes()
+	recordBuf := bytes.NewBuffer(make([]byte, 0, recSize))
+	hmacBuf := bytes.NewBuffer(make([]byte, 0, hmacSize))
+	ok := false
+	defer func() {
+		if !ok {
+			clear(recordBuf.Bytes())
+			clear(hmacBuf.Bytes())
 		}
+	}()
+
+	var writeErr error
+	writeBytes := func(id byte, data []byte) {
+		if writeErr != nil {
+			return
+		}
+		writeErr = writeBytesField(recordBuf, hmacBuf, id, data)
+	}
+	writeUint32 := func(id byte, val uint32) {
+		if writeErr != nil {
+			return
+		}
+		writeErr = writeUint32Field(recordBuf, hmacBuf, id, val)
 	}
 
 	// Version is required and should be first
-	appendField(headerVersion, h.Version[:])
-	appendField(headerUUID, h.UUID[:])
-	appendField(headerPreferences, []byte(h.Preferences))
-	appendField(headerTree, []byte(h.Tree))
+	writeBytes(headerVersion, h.Version[:])
+	writeBytes(headerUUID, h.UUID[:])
+	writeBytes(headerPreferences, []byte(h.Preferences))
+	writeBytes(headerTree, []byte(h.Tree))
 	if !h.LastSave.IsZero() {
-		appendField(headerLastSave, uint32(h.LastSave.Unix()))
+		writeUint32(headerLastSave, uint32(h.LastSave.Unix()))
 	}
-	appendField(headerLastSaveBy, h.LastSaveBy)
-	appendField(headerLastSaveUser, h.LastSaveUser)
-	appendField(headerLastSaveHost, h.LastSaveHost)
-	appendField(headerName, []byte(h.Name))
-	appendField(headerDescription, []byte(h.Description))
-	appendField(headerFilters, []byte(h.Filters))
-	appendField(headerRecentyUsed, []byte(h.RecentyUsed))
-	appendField(headerPasswordPolicy, []byte(h.PasswordPolicy))
+	writeBytes(headerLastSaveBy, h.LastSaveBy)
+	writeBytes(headerLastSaveUser, h.LastSaveUser)
+	writeBytes(headerLastSaveHost, h.LastSaveHost)
+	writeBytes(headerName, []byte(h.Name))
+	writeBytes(headerDescription, []byte(h.Description))
+	writeBytes(headerFilters, []byte(h.Filters))
+	writeBytes(headerRecentyUsed, []byte(h.RecentyUsed))
+	writeBytes(headerPasswordPolicy, []byte(h.PasswordPolicy))
 	for _, group := range h.EmptyGroups {
-		appendField(headerEmptyGroups, []byte(group))
+		writeBytes(headerEmptyGroups, []byte(group))
+	}
+	if writeErr != nil {
+		return nil, nil, writeErr
+	}
+	for _, field := range h.UnknownFields {
+		if field.Type == headerEndOfEntry {
+			return nil, nil, fmt.Errorf("unknown header field cannot use end-of-entry type 0x%02x", field.Type)
+		}
+		if isKnownHeaderField(field.Type) {
+			return nil, nil, fmt.Errorf("unknown header field cannot use known field type 0x%02x", field.Type)
+		}
+		if err := writeRawField(recordBuf, hmacBuf, field.Type, field.Data); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// End of entry
-	recordBuf.Write([]byte{0, 0, 0, 0})
-	recordBuf.WriteByte(headerEndOfEntry)
-	recordBuf.Write(pseudoRandomBytes(twofish.BlockSize - 5))
+	if err := writeRawField(recordBuf, hmacBuf, headerEndOfEntry, nil); err != nil {
+		return nil, nil, err
+	}
 
-	return recordBuf.Bytes(), hmacBuf.Bytes()
+	ok = true
+	return recordBuf.Bytes(), hmacBuf.Bytes(), nil
 }
 
-// UnmarshalHeader takes a byte slice and unmarshals it into a header struct, also returning the next position in the data and raw bytes
-// used so they can be reused for HMAC calculations.
-func UnmarshalHeader(data []byte) (header, int, []byte, error) {
+// unmarshalHeader takes a byte slice and unmarshals it into a header struct, also returning the next position in the data.
+func unmarshalHeader(data []byte) (header, int, error) {
 	var h header
-	var rdata []byte
-	fieldStart := 0
-	for {
-		if fieldStart+5 > len(data) {
-			return h, 0, rdata, errors.New("no END field found when UnMarshaling")
-		}
-		fieldLength := int(binary.LittleEndian.Uint32(data[fieldStart : fieldStart+4]))
-		btype := data[fieldStart+4 : fieldStart+5][0]
-		if fieldStart+fieldLength+5 > len(data) {
-			return h, fieldStart, rdata, fmt.Errorf("invalid field length %d at offset %d, exceeds data length %d", fieldLength, fieldStart, len(data))
-		}
-		fieldData := data[fieldStart+5 : fieldStart+fieldLength+5]
-		rdata = append(rdata, fieldData...)
-		fieldStart += fieldLength + 5
-		//The next field must start on a block boundary
-		blockmod := fieldStart % twofish.BlockSize
-		if blockmod != 0 {
-			fieldStart += twofish.BlockSize - blockmod
-		}
-
-		if btype == headerEndOfEntry {
-			return h, fieldStart, rdata, nil
-		}
-
-		if err := h.setField(btype, fieldData); err != nil {
-			// For forward compatibility, maybe we should ignore unknown fields?
-			// But the original code returned error.
-			return h, fieldStart, rdata, err
-		}
-	}
+	size, err := unmarshalFields(data, headerEndOfEntry, &h)
+	return h, size, err
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,9 +14,31 @@ import (
 	"golang.org/x/crypto/twofish"
 )
 
+const (
+	// MaxDecryptIterations bounds the V3 key-stretching iteration count accepted
+	// by Decrypt to prevent unbounded CPU consumption on malicious inputs.
+	MaxDecryptIterations uint32 = 16_777_216
+
+	// MaxEncryptedDBSize bounds the encrypted payload size (in bytes) read by
+	// Decrypt before the PWS3-EOF marker to prevent unbounded memory growth.
+	MaxEncryptedDBSize = 64 << 20 // 64 MiB
+)
+
+var eofMarker = [twofish.BlockSize]byte{'P', 'W', 'S', '3', '-', 'E', 'O', 'F', 'P', 'W', 'S', '3', '-', 'E', 'O', 'F'}
+
 // Decrypt Decrypts the data in the reader using the given password and populates the information into the db
 func (db *V3) Decrypt(reader io.Reader, passwd string) (int, error) {
+	return db.decryptWithLimits(reader, passwd, MaxDecryptIterations, MaxEncryptedDBSize)
+}
+
+func (db *V3) decryptWithLimits(reader io.Reader, passwd string, maxIter uint32, maxEncryptedSize int) (int, error) {
 	cr := &CountingReader{Reader: reader}
+	var parsed V3
+	defer func() {
+		clear(parsed.StretchedKey[:])
+		clear(parsed.EncryptionKey[:])
+		clear(parsed.HMACKey[:])
+	}()
 
 	// The TAG is 4 ascii characters, should be "PWS3"
 	tag := make([]byte, 4)
@@ -27,59 +50,65 @@ func (db *V3) Decrypt(reader io.Reader, passwd string) (int, error) {
 	}
 
 	// Read the Salt
-	if _, err := io.ReadFull(cr, db.Salt[:]); err != nil {
+	if _, err := io.ReadFull(cr, parsed.Salt[:]); err != nil {
 		return cr.BytesRead, err
 	}
 
 	// Read iter
-	if err := binary.Read(cr, binary.LittleEndian, &db.Iter); err != nil {
+	if err := binary.Read(cr, binary.LittleEndian, &parsed.Iter); err != nil {
 		return cr.BytesRead, err
 	}
+	if parsed.Iter == 0 || parsed.Iter > maxIter {
+		return cr.BytesRead, fmt.Errorf("invalid iteration count %d: must be between 1 and %d", parsed.Iter, maxIter)
+	}
 
-	// Verify the password
-	db.calculateStretchKey(passwd)
+	// Verify the password in constant time
+	parsed.calculateStretchKey(passwd)
 	var keyHash [sha256.Size]byte
 	if _, err := io.ReadFull(cr, keyHash[:]); err != nil {
 		return cr.BytesRead, err
 	}
-	if keyHash != sha256.Sum256(db.StretchedKey[:]) {
+	expectedKeyHash := sha256.Sum256(parsed.StretchedKey[:])
+	if subtle.ConstantTimeCompare(keyHash[:], expectedKeyHash[:]) != 1 {
 		return cr.BytesRead, errors.New("invalid password")
 	}
 
 	//extract the encryption and hmac keys
 	keyData := make([]byte, 64)
+	defer clear(keyData)
 	if _, err := io.ReadFull(cr, keyData); err != nil {
 		return cr.BytesRead, err
 	}
-	db.extractKeys(keyData)
+	parsed.extractKeys(keyData)
 
-	if _, err := io.ReadFull(cr, db.CBCIV[:]); err != nil {
+	if _, err := io.ReadFull(cr, parsed.CBCIV[:]); err != nil {
 		return cr.BytesRead, err
 	}
 
 	// All following fields are encrypted with twofish in CBC mode until the EOF, find the EOF
 	var encryptedDB []byte
-	var encryptedSize int
+	var blockBytes [twofish.BlockSize]byte
 	for {
-		blockBytes := make([]byte, twofish.BlockSize)
-		if _, err := io.ReadFull(cr, blockBytes); err != nil {
+		if _, err := io.ReadFull(cr, blockBytes[:]); err != nil {
 			return cr.BytesRead, err
 		}
 
-		if string(blockBytes) == "PWS3-EOFPWS3-EOF" {
+		if blockBytes == eofMarker {
 			break
-		} else {
-			encryptedSize += twofish.BlockSize
-			encryptedDB = append(encryptedDB, blockBytes...)
 		}
+		if len(encryptedDB)+twofish.BlockSize > maxEncryptedSize {
+			return cr.BytesRead, fmt.Errorf("encrypted database size exceeds maximum of %d bytes", maxEncryptedSize)
+		}
+		encryptedDB = append(encryptedDB, blockBytes[:]...)
 	}
 
-	block, err := twofish.NewCipher(db.EncryptionKey[:])
+	block, err := twofish.NewCipher(parsed.EncryptionKey[:])
 	if err != nil {
-		return 0, err
+		return cr.BytesRead, err
 	}
-	decrypter := cipher.NewCBCDecrypter(block, db.CBCIV[:])
-	decryptedDB := make([]byte, encryptedSize) // The EOF and HMAC are after the encrypted section
+	decrypter := cipher.NewCBCDecrypter(block, parsed.CBCIV[:])
+	decryptedDB := encryptedDB // Decrypt in-place; the EOF and HMAC are after the encrypted section
+	defer clear(decryptedDB)
 	decrypter.CryptBlocks(decryptedDB, encryptedDB)
 
 	// Verify expected end of data
@@ -88,31 +117,81 @@ func (db *V3) Decrypt(reader io.Reader, passwd string) (int, error) {
 		return cr.BytesRead, err
 	}
 
-	//UnMarshal the decrypted DB, first the header
-	header, hdrSize, headerHMACData, err := UnmarshalHeader(decryptedDB)
-	if err != nil {
-		return cr.BytesRead, errors.New("error parsing the unencrypted header - " + err.Error())
-	}
-	db.Header = header
-
-	_, recordHMACData, err := db.unmarshalRecords(decryptedDB[hdrSize:])
-	if err != nil {
-		return cr.BytesRead, errors.New("error parsing the unencrypted records - " + err.Error())
-	}
-	hmacData := append(headerHMACData, recordHMACData...)
-
-	// Verify HMAC - The HMAC is only calculated on the header/field values not length/type
-	db.calculateHMAC(hmacData)
-	if !hmac.Equal(db.HMAC[:], expectedHMAC) {
+	// Verify HMAC before parsing/validating field values so tampered ciphertexts
+	// cannot trigger plaintext-dependent parse errors or populate untrusted state.
+	// Always execute hmac.Equal even if framing failed to reduce timing signal.
+	calculatedHMAC, hmacErr := parsed.computeDecryptedHMAC(decryptedDB)
+	hmacMatch := hmac.Equal(calculatedHMAC[:], expectedHMAC)
+	if hmacErr != nil || !hmacMatch {
 		return cr.BytesRead, errors.New("error calculated HMAC does not match read HMAC")
 	}
 
-	// Ensure the DB has a UUID
-	if db.Header.UUID == [16]byte{} {
-		db.Header.UUID = [16]byte(uuid.NewRandom().Array())
+	// UnMarshal the authenticated decrypted DB, first the header
+	hdr, hdrSize, err := unmarshalHeader(decryptedDB)
+	if err != nil {
+		return cr.BytesRead, fmt.Errorf("error parsing the unencrypted header - %w", err)
 	}
 
+	records, err := unmarshalRecords(decryptedDB[hdrSize:])
+	if err != nil {
+		return cr.BytesRead, fmt.Errorf("error parsing the unencrypted records - %w", err)
+	}
+
+	// Ensure the DB has a UUID
+	if hdr.UUID == [16]byte{} {
+		hdr.UUID = [16]byte(uuid.NewRandom().Array())
+	}
+
+	parsed.HMAC = calculatedHMAC
+	parsed.Header = hdr
+	parsed.Records = records
+	parsed.LastSavePath = db.LastSavePath
+	*db = parsed
+
 	return cr.BytesRead, nil
+}
+
+// computeDecryptedHMAC scans the block-aligned V3 framing without parsing field values
+// and computes the SHA-256 HMAC over all header and record field payloads.
+// Both valid-framing and framing-error paths hash the remaining byte budget and run
+// two HMAC finalizations so both paths process len(decryptedDB) total bytes and minimize
+// timing differences between malformed framing and invalid MACs.
+func (db *V3) computeDecryptedHMAC(decryptedDB []byte) ([32]byte, error) {
+	hmacHash := hmac.New(sha256.New, db.HMACKey[:])
+	bytesHashed := 0
+	writeField := func(_ byte, fieldData []byte) error {
+		hmacHash.Write(fieldData)
+		bytesHashed += len(fieldData)
+		return nil
+	}
+
+	var scanErr error
+	hdrSize, err := scanFields(decryptedDB, headerEndOfEntry, writeField)
+	if err != nil {
+		scanErr = err
+	} else {
+		for recordStart := hdrSize; recordStart < len(decryptedDB); {
+			recordLen, err := scanFields(decryptedDB[recordStart:], recordEndOfEntry, writeField)
+			if err != nil {
+				scanErr = err
+				break
+			}
+			recordStart += recordLen
+		}
+	}
+
+	var sum [sha256.Size]byte
+	hmacHash.Sum(sum[:0])
+
+	// Hash the remaining byte budget (len(decryptedDB) - bytesHashed) and run a second
+	// finalization on every path so valid framing and framing errors do equal work.
+	if remaining := len(decryptedDB) - bytesHashed; remaining > 0 {
+		hmacHash.Write(decryptedDB[:remaining])
+	}
+	var dummySum [sha256.Size]byte
+	hmacHash.Sum(dummySum[:0])
+
+	return sum, scanErr
 }
 
 // CountingReader wraps an io.Reader and counts the bytes read
@@ -130,80 +209,35 @@ func (r *CountingReader) Read(p []byte) (n int, err error) {
 // Pull encryptionKey and HMAC key from the 64byte keyData
 func (db *V3) extractKeys(keyData []byte) {
 	c, _ := twofish.NewCipher(db.StretchedKey[:])
-	k1 := make([]byte, 16)
-	c.Decrypt(k1, keyData[:16])
-	k2 := make([]byte, 16)
-	c.Decrypt(k2, keyData[16:32])
-	copy(db.EncryptionKey[:], append(k1, k2...))
-
-	l1 := make([]byte, 16)
-	c.Decrypt(l1, keyData[32:48])
-	l2 := make([]byte, 16)
-	c.Decrypt(l2, keyData[48:])
-	copy(db.HMACKey[:], append(l1, l2...))
+	c.Decrypt(db.EncryptionKey[:16], keyData[:16])
+	c.Decrypt(db.EncryptionKey[16:], keyData[16:32])
+	c.Decrypt(db.HMACKey[:16], keyData[32:48])
+	c.Decrypt(db.HMACKey[16:], keyData[48:64])
 }
 
-// fieldSetter interface for types that can set fields by ID
-type fieldSetter interface {
-	setField(id byte, data []byte) error
-}
-
-// UnMarshal the records returning records length, a byte array of data for hmac calculations and error or nil
+// unmarshalRecords unmarshals all records into a map keyed by UUID.
 // The EOF string records end with is "PWS3-EOFPWS3-EOF"
-func (db *V3) unmarshalRecords(records []byte) (int, []byte, error) {
+func unmarshalRecords(records []byte) (map[[16]byte]Record, error) {
 	recordStart := 0
-	var hmacData []byte
-	db.Records = make(map[[16]byte]Record)
+	parsedRecords := make(map[[16]byte]Record)
 	for recordStart < len(records) {
 		record := &Record{}
-		recordLength, recordData, err := unmarshalRecord(records[recordStart:], record)
+		recordLength, err := unmarshalRecord(records[recordStart:], record)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing record - %w", err)
+		}
 		if record.UUID == [16]byte{} {
 			record.UUID = [16]byte(uuid.NewRandom().Array())
 		}
-		db.Records[record.UUID] = *record
-		if err != nil {
-			return recordStart, hmacData, errors.New("error parsing record - " + err.Error())
-		}
-		hmacData = append(hmacData, recordData...)
+		parsedRecords[record.UUID] = *record
 		recordStart += recordLength
 	}
 
-	if recordStart > len(records) {
-		return recordStart, hmacData, errors.New("encountered a record with invalid length")
-	}
-	return recordStart, hmacData, nil
+	return parsedRecords, nil
 }
 
-// UnMarshal a single record from the given records []byte, writing to fields in recordFieldMap, return record size, raw record Data and error or nil
-// Individual records stop with an END field
-// This function is used both to UnMarshal the header and individual records in the DB
-func unmarshalRecord(records []byte, setter fieldSetter) (int, []byte, error) {
-	var rdata []byte
-	fieldStart := 0
-	for {
-		if fieldStart > len(records) {
-			return 0, rdata, errors.New("no END field found when UnMarshaling")
-		}
-		fieldLength := int(binary.LittleEndian.Uint32(records[fieldStart : fieldStart+4]))
-		btype := records[fieldStart+4 : fieldStart+5][0]
-		if fieldStart+fieldLength+5 > len(records) {
-			return 0, rdata, fmt.Errorf("invalid field length %d at offset %d, exceeds records length %d", fieldLength, fieldStart, len(records))
-		}
-		data := records[fieldStart+5 : fieldStart+fieldLength+5]
-		rdata = append(rdata, data...)
-		fieldStart += fieldLength + 5
-		//The next field must start on a block boundary
-		blockmod := fieldStart % twofish.BlockSize
-		if blockmod != 0 {
-			fieldStart += twofish.BlockSize - blockmod
-		}
-
-		if btype == recordEndOfEntry { // Using RecordEndOfEntry as generic end marker, assuming it's same for header
-			return fieldStart, rdata, nil
-		}
-
-		if err := setter.setField(btype, data); err != nil {
-			return fieldStart, rdata, err
-		}
-	}
+// unmarshalRecord unmarshals a single record from records into setter,
+// returning record size and any error.
+func unmarshalRecord(records []byte, setter fieldSetter) (int, error) {
+	return unmarshalFields(records, recordEndOfEntry, setter)
 }

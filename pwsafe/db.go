@@ -51,7 +51,7 @@ func (db *V3) DeleteRecord(id [16]byte) {
 func (db V3) RecordByTitle(title string) (Record, bool) {
 	for _, record := range db.Records {
 		if record.Title == title {
-			return record, true
+			return record.Clone(), true
 		}
 	}
 	return Record{}, false
@@ -182,7 +182,7 @@ func (db *V3) SetRecord(record Record) [16]byte {
 		if equal {
 			return record.UUID
 		}
-	} else {
+	} else if record.CreateTime.IsZero() {
 		record.CreateTime = now
 	}
 
@@ -191,24 +191,36 @@ func (db *V3) SetRecord(record Record) [16]byte {
 	}
 
 	record.ModTime = now
-	db.Records[record.UUID] = record
+	db.Records[record.UUID] = record.Clone()
 	db.LastMod = now
 	return record.UUID
 }
 
-// calculateHMAC calculate and set db.HMAC for the unencrypted data using HMACKey
-func (db *V3) calculateHMAC(unencrypted []byte) {
+func (db *V3) computeHMAC(chunks ...[]byte) [32]byte {
 	hmacHash := hmac.New(sha256.New, db.HMACKey[:])
-	hmacHash.Write(unencrypted)
-	copy(db.HMAC[:], hmacHash.Sum(nil))
+	for _, chunk := range chunks {
+		hmacHash.Write(chunk)
+	}
+	var sum [32]byte
+	copy(sum[:], hmacHash.Sum(nil))
+	return sum
+}
+
+// calculateHMAC calculate and set db.HMAC for the unencrypted data using HMACKey
+func (db *V3) calculateHMAC(chunks ...[]byte) {
+	db.HMAC = db.computeHMAC(chunks...)
 }
 
 // calculateStretchKey Using the db Salt and Iter along with the passwd calculate the stretch key
 func (db *V3) calculateStretchKey(passwd string) {
-	iterations := int(db.Iter)
-	salted := append([]byte(passwd), db.Salt[:]...)
+	salted := make([]byte, len(passwd)+len(db.Salt))
+	defer clear(salted)
+	copy(salted, passwd)
+	copy(salted[len(passwd):], db.Salt[:])
+
 	stretched := sha256.Sum256(salted)
-	for i := 0; i < iterations; i++ {
+	defer clear(stretched[:])
+	for i := uint32(0); i < db.Iter; i++ {
 		stretched = sha256.Sum256(stretched[:])
 	}
 	db.StretchedKey = stretched

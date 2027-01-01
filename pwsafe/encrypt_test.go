@@ -1,11 +1,25 @@
 package pwsafe
 
 import (
+	"bytes"
+	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
 
 // TestSaveSimpleDB - save simple DB, reopen and verify contents match the original but keys don't
 func TestSaveSimpleDB(t *testing.T) {
@@ -237,4 +251,412 @@ func TestNewV3(t *testing.T) {
 	equal, err := orig.Equal(readNew)
 	assert.Nil(t, err)
 	assert.Equal(t, true, equal)
+}
+
+func TestPreserveUnknownFieldsRoundTrip(t *testing.T) {
+	db := NewV3("UnknownFieldsDB", "password")
+	db.Header.UnknownFields = []UnknownField{
+		{Type: 0x12, Data: []byte("yubico-data")},
+		{Type: 0xdf, Data: []byte{}},
+		{Type: 0xfe, Data: []byte{0x01, 0x02, 0x03, 0x04}},
+		{Type: 0xfe, Data: []byte{0x05, 0x06}},
+	}
+
+	recUUID := db.SetRecord(Record{
+		Title:    "EntryWithUnknown",
+		Username: "alice",
+		Password: "secret",
+		UnknownFields: []UnknownField{
+			{Type: 0x1b, Data: []byte("TOTPSECRET")},
+			{Type: 0x20, Data: []byte{}},
+			{Type: 0xe1, Data: []byte{0x00, 0xff, 0x7f, 0x80}},
+			{Type: 0xe1, Data: []byte("second-value")},
+		},
+	})
+
+	// First encrypt/decrypt round trip (verifies HMAC and preservation)
+	var buf1 bytes.Buffer
+	require.NoError(t, db.Encrypt(&buf1))
+
+	loaded1 := &V3{}
+	_, err := loaded1.Decrypt(&buf1, "password")
+	require.NoError(t, err)
+
+	equal, err := db.Equal(loaded1)
+	require.NoError(t, err)
+	assert.True(t, equal)
+	assert.Equal(t, db.Header.UnknownFields, loaded1.Header.UnknownFields)
+	assert.Equal(t, db.Records[recUUID].UnknownFields, loaded1.Records[recUUID].UnknownFields)
+
+	// Modify a known field on the loaded record, save again, and verify unknown fields survive
+	rec := loaded1.Records[recUUID]
+	rec.Notes = "updated notes"
+	loaded1.SetRecord(rec)
+
+	var buf2 bytes.Buffer
+	require.NoError(t, loaded1.Encrypt(&buf2))
+
+	loaded2 := &V3{}
+	_, err = loaded2.Decrypt(&buf2, "password")
+	require.NoError(t, err)
+
+	equal, err = loaded1.Equal(loaded2)
+	require.NoError(t, err)
+	assert.True(t, equal)
+	assert.Equal(t, db.Header.UnknownFields, loaded2.Header.UnknownFields)
+	assert.Equal(t, db.Records[recUUID].UnknownFields, loaded2.Records[recUUID].UnknownFields)
+	assert.Equal(t, "updated notes", loaded2.Records[recUUID].Notes)
+}
+
+func TestEncrypt_ErrorDoesNotMutateOrWrite(t *testing.T) {
+	t.Run("Invalid header unknown field", func(t *testing.T) {
+		db := NewV3("AtomicHeaderErr", "password")
+		origLastSave := time.Now().Add(-time.Hour)
+		db.Header.LastSave = origLastSave
+		db.LastMod = time.Now()
+		origVersion := db.Header.Version
+		origLastSaveBy := bytes.Clone(db.Header.LastSaveBy)
+		origEncKey := db.EncryptionKey
+		origHMACKey := db.HMACKey
+		origCBCIV := db.CBCIV
+		origHMAC := db.HMAC
+
+		db.Header.UnknownFields = []UnknownField{{Type: headerEndOfEntry, Data: []byte("bad")}}
+
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Equal(t, 0, buf.Len(), "Encrypt must not write partial output on marshal error")
+		assert.True(t, db.NeedsSave(), "NeedsSave must remain true after failed Encrypt")
+		assert.Equal(t, origLastSave, db.Header.LastSave)
+		assert.Equal(t, origVersion, db.Header.Version)
+		assert.Equal(t, origLastSaveBy, db.Header.LastSaveBy)
+		assert.Equal(t, origEncKey, db.EncryptionKey)
+		assert.Equal(t, origHMACKey, db.HMACKey)
+		assert.Equal(t, origCBCIV, db.CBCIV)
+		assert.Equal(t, origHMAC, db.HMAC)
+	})
+
+	t.Run("Invalid record field", func(t *testing.T) {
+		db := NewV3("AtomicRecordErr", "password")
+		origLastSave := time.Now().Add(-time.Hour)
+		db.Header.LastSave = origLastSave
+		db.SetRecord(Record{
+			Title:         "BadRec",
+			Password:      "secret",
+			UnknownFields: []UnknownField{{Type: recordPassword, Data: []byte("override")}},
+		})
+
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Equal(t, 0, buf.Len(), "Encrypt must not write partial output on record marshal error")
+		assert.True(t, db.NeedsSave(), "NeedsSave must remain true after failed Encrypt")
+		assert.Equal(t, origLastSave, db.Header.LastSave)
+	})
+
+	t.Run("WritePWSafeFile does not truncate existing file on marshal error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "existing.psafe3")
+		db := NewV3("ExistingDB", "password")
+		db.SetRecord(Record{Title: "Valid", Password: "secret"})
+		require.NoError(t, WritePWSafeFile(db, path))
+
+		beforeBytes, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NotEmpty(t, beforeBytes)
+
+		db.Header.UnknownFields = []UnknownField{{Type: headerName, Data: []byte("invalid")}}
+		err = WritePWSafeFile(db, path)
+		require.Error(t, err)
+
+		afterBytes, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, beforeBytes, afterBytes, "Existing file must remain intact when WritePWSafeFile fails")
+	})
+
+	t.Run("Failing io.Writer does not mutate db", func(t *testing.T) {
+		db := NewV3("WriterErrDB", "password")
+		origLastSave := time.Now().Add(-time.Hour)
+		db.Header.LastSave = origLastSave
+		db.LastMod = time.Now()
+		origVersion := db.Header.Version
+		origLastSaveBy := bytes.Clone(db.Header.LastSaveBy)
+		origEncKey := db.EncryptionKey
+		origHMACKey := db.HMACKey
+		origCBCIV := db.CBCIV
+		origHMAC := db.HMAC
+
+		writeErr := errors.New("simulated write failure")
+		err := db.Encrypt(failingWriter{err: writeErr})
+		require.ErrorIs(t, err, writeErr)
+		assert.True(t, db.NeedsSave())
+		assert.Equal(t, origLastSave, db.Header.LastSave)
+		assert.Equal(t, origVersion, db.Header.Version)
+		assert.Equal(t, origLastSaveBy, db.Header.LastSaveBy)
+		assert.Equal(t, origEncKey, db.EncryptionKey)
+		assert.Equal(t, origHMACKey, db.HMACKey)
+		assert.Equal(t, origCBCIV, db.CBCIV)
+		assert.Equal(t, origHMAC, db.HMAC)
+	})
+
+	t.Run("WritePWSafeFile empty path returns error without mutating db", func(t *testing.T) {
+		db := NewV3("EmptyPathDB", "password")
+		origLastSave := time.Now().Add(-time.Hour)
+		db.Header.LastSave = origLastSave
+		db.LastMod = time.Now()
+		origEncKey := db.EncryptionKey
+
+		err := WritePWSafeFile(db, "")
+		require.Error(t, err)
+		assert.Equal(t, origLastSave, db.Header.LastSave)
+		assert.Equal(t, origEncKey, db.EncryptionKey)
+		assert.True(t, db.NeedsSave())
+	})
+
+	t.Run("WritePWSafeFile I/O error preserves db state and LastSavePath", func(t *testing.T) {
+		db := NewV3("IOErrDB", "password")
+		origLastSave := time.Now().Add(-time.Hour)
+		db.Header.LastSave = origLastSave
+		db.LastMod = time.Now()
+		db.LastSavePath = "/original/path.psafe3"
+		origVersion := db.Header.Version
+		origEncKey := db.EncryptionKey
+		origHMACKey := db.HMACKey
+		origCBCIV := db.CBCIV
+		origHMAC := db.HMAC
+
+		badPath := filepath.Join(t.TempDir(), "nonexistent-dir", "db.psafe3")
+		err := WritePWSafeFile(db, badPath)
+		require.Error(t, err)
+		assert.Equal(t, "/original/path.psafe3", db.LastSavePath)
+		assert.Equal(t, origLastSave, db.Header.LastSave)
+		assert.Equal(t, origVersion, db.Header.Version)
+		assert.Equal(t, origEncKey, db.EncryptionKey)
+		assert.Equal(t, origHMACKey, db.HMACKey)
+		assert.Equal(t, origCBCIV, db.CBCIV)
+		assert.Equal(t, origHMAC, db.HMAC)
+		assert.True(t, db.NeedsSave())
+	})
+
+	t.Run("WritePWSafeFile uses 0600 permissions and leaves no temp files", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "secure.psafe3")
+		db := NewV3("SecureDB", "password")
+		db.SetRecord(Record{Title: "Entry", Password: "secret"})
+
+		require.NoError(t, WritePWSafeFile(db, path))
+		// Overwrite existing file to verify atomic replacement as well
+		db.SetRecord(Record{Title: "Entry2", Password: "secret2"})
+		require.NoError(t, WritePWSafeFile(db, path))
+
+		if runtime.GOOS != "windows" && runtime.GOOS != "js" {
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+		}
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "secure.psafe3", entries[0].Name())
+	})
+
+	t.Run("WritePWSafeFile nil database returns error", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nil.psafe3")
+		err := WritePWSafeFile(nil, path)
+		require.Error(t, err)
+		_, statErr := os.Stat(path)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+	})
+
+	t.Run("WritePWSafeFile replaces symlink atomically without modifying target", func(t *testing.T) {
+		if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+			t.Skip("symlink test skipped on windows/js")
+		}
+
+		targetDir := t.TempDir()
+		linkDir := t.TempDir()
+		targetPath := filepath.Join(targetDir, "target.psafe3")
+		linkPath := filepath.Join(linkDir, "vault-link.psafe3")
+
+		require.NoError(t, os.WriteFile(targetPath, []byte("untouched-target"), 0600))
+		require.NoError(t, os.Symlink(targetPath, linkPath))
+
+		db := NewV3("ReplaceSymlinkDB", "password")
+		db.SetRecord(Record{Title: "Entry", Password: "secret"})
+		require.NoError(t, WritePWSafeFile(db, linkPath))
+		assert.Equal(t, linkPath, db.LastSavePath)
+
+		info, err := os.Lstat(linkPath)
+		require.NoError(t, err)
+		assert.Zero(t, info.Mode()&os.ModeSymlink, "atomic rename should replace symlink with regular file")
+		assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+		targetBytes, err := os.ReadFile(targetPath)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("untouched-target"), targetBytes)
+
+		reloaded, err := OpenPWSafeFile(linkPath, "password")
+		require.NoError(t, err)
+		_, ok := reloaded.RecordByTitle("Entry")
+		assert.True(t, ok)
+	})
+
+	t.Run("staged secrets are cleared without affecting committed db keys", func(t *testing.T) {
+		db := NewV3("SecretZeroDB", "password")
+		db.SetRecord(Record{Title: "Entry", Password: "secret"})
+
+		staged, err := db.encryptStaged()
+		require.NoError(t, err)
+		expectedEncKey := staged.encryptionKey
+		expectedHMACKey := staged.hmacKey
+		expectedCBCIV := staged.cbcIV
+		expectedHMAC := staged.hmac
+
+		db.commitEncrypted(staged)
+		staged.clearSecrets()
+
+		assert.Equal(t, [32]byte{}, staged.encryptionKey)
+		assert.Equal(t, [32]byte{}, staged.hmacKey)
+		assert.Equal(t, [16]byte{}, staged.cbcIV)
+		assert.Equal(t, [32]byte{}, staged.hmac)
+
+		assert.Equal(t, expectedEncKey, db.EncryptionKey)
+		assert.Equal(t, expectedHMACKey, db.HMACKey)
+		assert.Equal(t, expectedCBCIV, db.CBCIV)
+		assert.Equal(t, expectedHMAC, db.HMAC)
+
+		// Full Encrypt + Decrypt round-trip keeps committed keys populated on db
+		var buf bytes.Buffer
+		require.NoError(t, db.Encrypt(&buf))
+		assert.NotEqual(t, [32]byte{}, db.EncryptionKey)
+		assert.NotEqual(t, [32]byte{}, db.HMACKey)
+
+		reloaded := &V3{}
+		_, err = reloaded.Decrypt(&buf, "password")
+		require.NoError(t, err)
+		assert.Equal(t, db.EncryptionKey, reloaded.EncryptionKey)
+		assert.Equal(t, db.HMACKey, reloaded.HMACKey)
+		assert.Equal(t, db.StretchedKey, reloaded.StretchedKey)
+	})
+}
+
+func TestEncrypt_RejectsUninitializedDB(t *testing.T) {
+	t.Run("Nil database", func(t *testing.T) {
+		var db *V3
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Equal(t, 0, buf.Len())
+	})
+
+	t.Run("Zero-value database", func(t *testing.T) {
+		db := &V3{}
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+		assert.Equal(t, 0, buf.Len())
+		assert.True(t, db.Header.LastSave.IsZero())
+	})
+
+	t.Run("Zero iterations with non-zero StretchedKey", func(t *testing.T) {
+		db := NewV3("ZeroIter", "password")
+		db.Iter = 0
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+		assert.Equal(t, 0, buf.Len())
+	})
+
+	t.Run("Zero StretchedKey with non-zero iterations", func(t *testing.T) {
+		db := NewV3("ZeroKey", "password")
+		db.StretchedKey = [32]byte{}
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+		assert.Equal(t, 0, buf.Len())
+	})
+
+	t.Run("Iterations exceeding MaxDecryptIterations", func(t *testing.T) {
+		db := NewV3("TooManyIter", "password")
+		db.Iter = MaxDecryptIterations + 1
+		var buf bytes.Buffer
+		err := db.Encrypt(&buf)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid iteration count")
+		assert.Equal(t, 0, buf.Len())
+	})
+}
+
+func TestMarshal_PreSizedBuffersExactCapacity(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	h := newHeader("FullHeader")
+	h.Description = "Description text"
+	h.Preferences = "prefs"
+	h.Tree = "0101"
+	h.LastSave = now
+	h.LastSaveBy = []byte("gopwsafe")
+	h.LastSaveUser = []byte("alice")
+	h.LastSaveHost = []byte("host")
+	h.Filters = "filters"
+	h.RecentyUsed = "recent"
+	h.PasswordPolicy = "policy"
+	h.EmptyGroups = []string{"Empty1", "", "Empty2"}
+	h.UnknownFields = []UnknownField{
+		{Type: 0xdf, Data: nil},
+		{Type: 0xfe, Data: []byte("opaque-header-data")},
+	}
+
+	hBytes, hHMAC, err := h.marshal()
+	require.NoError(t, err)
+	assert.Equal(t, len(hBytes), cap(hBytes), "header marshal buffer must not reallocate")
+	assert.Equal(t, len(hHMAC), cap(hHMAC), "header HMAC buffer must not reallocate")
+
+	r := Record{
+		AccessTime:             now,
+		Autotype:               `\u\t\p\n`,
+		CreateTime:             now,
+		DoubleClickAction:      [2]byte{0x01, 0x02},
+		Email:                  "alice@example.com",
+		Group:                  "Work",
+		ModTime:                now,
+		Notes:                  "Secret notes spanning multiple blocks 0123456789abcdef",
+		OwnSymbolsForPassword:  "!@#$%",
+		Password:               "super-secret-password",
+		PasswordExpiry:         now.Add(24 * time.Hour),
+		PasswordExpiryInterval: 90,
+		PasswordHistory:        "10a00",
+		PasswordModTime:        "1234",
+		PasswordPolicy:         "policy",
+		PasswordPolicyName:     "default",
+		ProtectedEntry:         1,
+		RunCommand:             "echo hi",
+		ShiftDoubleClickAction: [2]byte{0x03, 0x04},
+		Title:                  "FullRecord",
+		UnknownFields: []UnknownField{
+			{Type: 0xdf, Data: []byte{}},
+			{Type: 0x1b, Data: []byte("TOTPSECRET")},
+		},
+		Username: "alice",
+		URL:      "https://example.com",
+		UUID:     [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+	}
+
+	rBytes, rHMAC, err := r.marshal()
+	require.NoError(t, err)
+	assert.Equal(t, len(rBytes), cap(rBytes), "record marshal buffer must not reallocate")
+	assert.Equal(t, len(rHMAC), cap(rHMAC), "record HMAC buffer must not reallocate")
+
+	db := NewV3("PreSizeDB", "password")
+	db.SetRecord(r)
+	db.SetRecord(Record{Title: "Second", Password: "pw2"})
+
+	allRecBytes, allHMACBytes, err := db.marshalRecords()
+	require.NoError(t, err)
+	assert.Equal(t, len(allRecBytes), cap(allRecBytes), "marshalRecords buffer must not reallocate")
+	assert.Equal(t, len(allHMACBytes), cap(allHMACBytes), "marshalRecords HMAC buffer must not reallocate")
 }

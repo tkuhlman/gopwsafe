@@ -1,3 +1,5 @@
+//go:build js && wasm
+
 package main
 
 import (
@@ -401,6 +403,22 @@ func updateRecord(this js.Value, args []js.Value) any {
 	}
 
 	record, _ := dto.toRecord()
+	if record.UUID == [16]byte{} {
+		record.UUID = oldUUID
+	}
+	if oldUUID != record.UUID {
+		if _, exists := db.Records[record.UUID]; exists {
+			return `{"error":"target uuid already exists"}`
+		}
+	}
+
+	if oldRec, ok := db.Records[oldUUID]; ok {
+		record.UnknownFields = oldRec.UnknownFields
+		record.OwnSymbolsForPassword = oldRec.OwnSymbolsForPassword
+		if record.CreateTime.IsZero() {
+			record.CreateTime = oldRec.CreateTime
+		}
+	}
 
 	if oldUUID != record.UUID {
 		db.DeleteRecord(oldUUID)

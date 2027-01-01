@@ -109,3 +109,41 @@ func TestDeleteRecordByUUID(t *testing.T) {
 	assert.True(t, ok)
 	assert.NotEqual(t, target.UUID, remaining.UUID)
 }
+
+func TestRecordSliceIsolation(t *testing.T) {
+	db := NewV3("IsolationDB", "password")
+	origData := []byte("TOTPSECRET")
+	origFields := []UnknownField{{Type: 0x1b, Data: origData}}
+
+	id := db.SetRecord(Record{
+		Title:         "Entry",
+		Password:      "pass",
+		UnknownFields: origFields,
+	})
+
+	// Mutating caller slices after SetRecord must not affect stored record
+	origData[0] = 'X'
+	origFields[0].Type = 0xfe
+	assert.Equal(t, []UnknownField{{Type: 0x1b, Data: []byte("TOTPSECRET")}}, db.Records[id].UnknownFields)
+
+	// Mutating a record returned by RecordByTitle must not affect stored record
+	// and must still be detected as a change by SetRecord.
+	prevTime := time.Now().Add(-time.Second)
+	db.Header.LastSave = prevTime
+	db.LastMod = prevTime
+	assert.False(t, db.NeedsSave())
+
+	rec, ok := db.RecordByTitle("Entry")
+	assert.True(t, ok)
+	rec.UnknownFields[0].Data[0] = 'Z'
+	assert.Equal(t, []byte("TOTPSECRET"), db.Records[id].UnknownFields[0].Data)
+
+	db.SetRecord(rec)
+	assert.Equal(t, []byte("ZOTPSECRET"), db.Records[id].UnknownFields[0].Data)
+	assert.True(t, db.NeedsSave())
+
+	// Clone must deep-copy UnknownFields
+	cloned := rec.Clone()
+	cloned.UnknownFields[0].Data[0] = 'Q'
+	assert.Equal(t, []byte("ZOTPSECRET"), rec.UnknownFields[0].Data)
+}

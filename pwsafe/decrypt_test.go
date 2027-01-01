@@ -1,6 +1,10 @@
 package pwsafe
 
 import (
+	"bytes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/twofish"
 )
 
 func TestSimpleDB(t *testing.T) {
@@ -29,8 +35,254 @@ func TestSimpleDB(t *testing.T) {
 
 func TestBadHMAC(t *testing.T) {
 	// This test relies on the simple password db found at ./test_db/badHMAC.dat
-	_, err := OpenPWSafeFile("./test_dbs/badHMAC.dat", "password")
+	db, err := OpenPWSafeFile("./test_dbs/badHMAC.dat", "password")
 	assert.Equal(t, errors.New("error calculated HMAC does not match read HMAC"), err)
+	assert.Empty(t, db.Records, "Records must not be populated when HMAC verification fails")
+	assert.Equal(t, header{}, db.Header, "Header must not be populated when HMAC verification fails")
+}
+
+func TestBadHMAC_PreservesCleanStateWithUnknownFields(t *testing.T) {
+	src := NewV3("TamperTest", "password")
+	src.Header.UnknownFields = []UnknownField{{Type: 0x12, Data: []byte("yubico")}}
+	src.SetRecord(Record{
+		Title:         "Entry",
+		Password:      "secret",
+		UnknownFields: []UnknownField{{Type: 0x1b, Data: []byte("TOTPKEY")}},
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, src.Encrypt(&buf))
+
+	raw := buf.Bytes()
+	// Flip a bit in the trailing 32-byte HMAC
+	raw[len(raw)-1] ^= 0x01
+
+	target := &V3{}
+	_, err := target.Decrypt(bytes.NewReader(raw), "password")
+	require.Error(t, err)
+	assert.Equal(t, "error calculated HMAC does not match read HMAC", err.Error())
+	assert.Empty(t, target.Records)
+	assert.Equal(t, header{}, target.Header)
+	assert.Equal(t, [32]byte{}, target.HMAC)
+	assert.Equal(t, [32]byte{}, target.Salt)
+	assert.Equal(t, uint32(0), target.Iter)
+	assert.Equal(t, [32]byte{}, target.StretchedKey)
+	assert.Equal(t, [32]byte{}, target.EncryptionKey)
+	assert.Equal(t, [32]byte{}, target.HMACKey)
+	assert.Equal(t, [16]byte{}, target.CBCIV)
+}
+
+func TestDecrypt_FailurePreservesExistingDBState(t *testing.T) {
+	existing, err := OpenPWSafeFile("./test_dbs/simple.dat", "password")
+	require.NoError(t, err)
+
+	origSalt := existing.Salt
+	origIter := existing.Iter
+	origStretched := existing.StretchedKey
+	origEncKey := existing.EncryptionKey
+	origHMACKey := existing.HMACKey
+	origCBCIV := existing.CBCIV
+	origHMAC := existing.HMAC
+	origHeader := existing.Header.Clone()
+	origRecordCount := len(existing.Records)
+	origLastSavePath := existing.LastSavePath
+
+	// Create a different encrypted DB to attempt loading into existing
+	other := NewV3("OtherDB", "otherpass")
+	other.SetRecord(Record{Title: "Other", Password: "other"})
+	var otherBuf bytes.Buffer
+	require.NoError(t, other.Encrypt(&otherBuf))
+
+	// Case 1: wrong password must not mutate existing DB
+	_, err = existing.Decrypt(bytes.NewReader(otherBuf.Bytes()), "wrongpass")
+	require.Error(t, err)
+	assert.Equal(t, origSalt, existing.Salt)
+	assert.Equal(t, origIter, existing.Iter)
+	assert.Equal(t, origStretched, existing.StretchedKey)
+	assert.Equal(t, origEncKey, existing.EncryptionKey)
+	assert.Equal(t, origHMACKey, existing.HMACKey)
+	assert.Equal(t, origCBCIV, existing.CBCIV)
+	assert.Equal(t, origHMAC, existing.HMAC)
+	assert.Equal(t, origHeader, existing.Header)
+	assert.Len(t, existing.Records, origRecordCount)
+	assert.Equal(t, origLastSavePath, existing.LastSavePath)
+
+	// Case 2: tampered HMAC must not mutate existing DB
+	tampered := bytes.Clone(otherBuf.Bytes())
+	tampered[len(tampered)-1] ^= 0x01
+	_, err = existing.Decrypt(bytes.NewReader(tampered), "otherpass")
+	require.Error(t, err)
+	assert.Equal(t, origSalt, existing.Salt)
+	assert.Equal(t, origIter, existing.Iter)
+	assert.Equal(t, origStretched, existing.StretchedKey)
+	assert.Equal(t, origEncKey, existing.EncryptionKey)
+	assert.Equal(t, origHMACKey, existing.HMACKey)
+	assert.Equal(t, origCBCIV, existing.CBCIV)
+	assert.Equal(t, origHMAC, existing.HMAC)
+	assert.Equal(t, origHeader, existing.Header)
+	assert.Len(t, existing.Records, origRecordCount)
+	assert.Equal(t, origLastSavePath, existing.LastSavePath)
+}
+
+func TestDecrypt_TamperedCiphertextReturnsUniformHMACError(t *testing.T) {
+	src := NewV3("OracleTest", "password")
+	src.SetRecord(Record{Title: "Entry", Password: "secret"})
+	var buf bytes.Buffer
+	require.NoError(t, src.Encrypt(&buf))
+
+	// Flip a bit inside the first encrypted block (right after the 152-byte unencrypted PWS3 header),
+	// which corrupts the decrypted field length/framing.
+	tampered := bytes.Clone(buf.Bytes())
+	const unencryptedPrefixLen = 4 + 32 + 4 + 32 + 64 + 16
+	require.Greater(t, len(tampered), unencryptedPrefixLen+16)
+	tampered[unencryptedPrefixLen] ^= 0x80
+
+	target := &V3{}
+	_, err := target.Decrypt(bytes.NewReader(tampered), "password")
+	require.Error(t, err)
+	assert.Equal(t, "error calculated HMAC does not match read HMAC", err.Error())
+	assert.Empty(t, target.Records)
+	assert.Equal(t, header{}, target.Header)
+}
+
+func TestDecrypt_ValidHMACWithInvalidFieldLengthWrapsParseError(t *testing.T) {
+	// Construct an authenticated PWS3 stream whose header has an invalid 3-byte LastSave timestamp
+	// so HMAC succeeds first and phase-2 parsing returns a wrapped error.
+	db := NewV3("WrapErr", "password")
+	var raw bytes.Buffer
+	raw.WriteString("PWS3")
+	raw.Write(db.Salt[:])
+	var iterBuf [4]byte
+	binary.LittleEndian.PutUint32(iterBuf[:], db.Iter)
+	raw.Write(iterBuf[:])
+	stretchedSHA := sha256.Sum256(db.StretchedKey[:])
+	raw.Write(stretchedSHA[:])
+	require.NoError(t, db.refreshEncryptedKeys(&raw))
+	raw.Write(db.CBCIV[:])
+
+	var plaintext []byte
+	plaintext = append(plaintext, buildHeaderField(headerVersion, []byte{0x10, 0x03})...)
+	plaintext = append(plaintext, buildHeaderField(headerLastSave, []byte{0x01, 0x02, 0x03})...)
+	plaintext = append(plaintext, buildHeaderField(headerEndOfEntry, nil)...)
+
+	hmacSum := db.computeHMAC([]byte{0x10, 0x03}, []byte{0x01, 0x02, 0x03})
+
+	block, err := twofish.NewCipher(db.EncryptionKey[:])
+	require.NoError(t, err)
+	enc := make([]byte, len(plaintext))
+	cipher.NewCBCEncrypter(block, db.CBCIV[:]).CryptBlocks(enc, plaintext)
+	raw.Write(enc)
+	raw.WriteString("PWS3-EOFPWS3-EOF")
+	raw.Write(hmacSum[:])
+
+	target := &V3{}
+	_, err = target.Decrypt(bytes.NewReader(raw.Bytes()), "password")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid length for LastSave")
+	assert.NotNil(t, errors.Unwrap(err), "parse errors should wrap the underlying cause")
+}
+
+func TestDecrypt_RejectsInvalidIterationCount(t *testing.T) {
+	cases := []struct {
+		name string
+		iter uint32
+	}{
+		{name: "Zero iterations", iter: 0},
+		{name: "Just above max iterations", iter: MaxDecryptIterations + 1},
+		{name: "Max uint32 iterations", iter: 0xffffffff},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw bytes.Buffer
+			raw.WriteString("PWS3")
+			raw.Write(make([]byte, 32)) // salt
+			var iterBuf [4]byte
+			binary.LittleEndian.PutUint32(iterBuf[:], tc.iter)
+			raw.Write(iterBuf[:])
+
+			existing := NewV3("KeepMe", "password")
+			origHeader := existing.Header.Clone()
+			origIter := existing.Iter
+
+			_, err := existing.Decrypt(bytes.NewReader(raw.Bytes()), "password")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid iteration count")
+			assert.Equal(t, origHeader, existing.Header)
+			assert.Equal(t, origIter, existing.Iter)
+		})
+	}
+}
+
+func TestDecrypt_RejectsOversizedEncryptedPayload(t *testing.T) {
+	assert.Greater(t, MaxEncryptedDBSize, 0)
+	assert.Zero(t, MaxEncryptedDBSize%twofish.BlockSize)
+
+	src := NewV3("SizeLimitDB", "password")
+	src.SetRecord(Record{
+		Title:    "Entry",
+		Password: "secret",
+		Notes:    "some notes to push payload beyond 32 bytes",
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, src.Encrypt(&buf))
+	raw := buf.Bytes()
+
+	// Limit below actual encrypted payload size must fail cleanly without mutating target.
+	target := NewV3("Existing", "other")
+	origName := target.Header.Name
+	_, err := target.decryptWithLimits(bytes.NewReader(raw), "password", MaxDecryptIterations, 32)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds maximum")
+	assert.Equal(t, origName, target.Header.Name)
+
+	// Exact encrypted payload size must succeed.
+	const unencryptedPrefixLen = 4 + 32 + 4 + 32 + 64 + 16
+	const trailingLen = 16 + 32 // EOF marker + HMAC
+	exactEncryptedSize := len(raw) - unencryptedPrefixLen - trailingLen
+	require.Greater(t, exactEncryptedSize, 32)
+
+	reloaded := &V3{}
+	_, err = reloaded.decryptWithLimits(bytes.NewReader(raw), "password", MaxDecryptIterations, exactEncryptedSize)
+	require.NoError(t, err)
+	assert.Equal(t, "SizeLimitDB", reloaded.Header.Name)
+
+	// One block below exact size must fail.
+	reloadedSmall := &V3{}
+	_, err = reloadedSmall.decryptWithLimits(bytes.NewReader(raw), "password", MaxDecryptIterations, exactEncryptedSize-twofish.BlockSize)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds maximum")
+}
+
+func TestComputeDecryptedHMAC_EqualizedPaths(t *testing.T) {
+	db := NewV3("HMACTest", "password")
+	require.NoError(t, db.refreshEncryptedKeys(&bytes.Buffer{}))
+
+	var validPlaintext []byte
+	validPlaintext = append(validPlaintext, buildHeaderField(headerVersion, []byte{0x10, 0x03})...)
+	validPlaintext = append(validPlaintext, buildHeaderField(headerName, []byte("HMACTest"))...)
+	validPlaintext = append(validPlaintext, buildHeaderField(headerEndOfEntry, nil)...)
+	validPlaintext = append(validPlaintext, buildHeaderField(recordTitle, []byte("Entry"))...)
+	validPlaintext = append(validPlaintext, buildHeaderField(recordPassword, []byte("secret"))...)
+	validPlaintext = append(validPlaintext, buildHeaderField(recordEndOfEntry, nil)...)
+
+	expected := db.computeHMAC([]byte{0x10, 0x03}, []byte("HMACTest"), []byte("Entry"), []byte("secret"))
+	got, err := db.computeDecryptedHMAC(validPlaintext)
+	require.NoError(t, err)
+	assert.Equal(t, expected, got, "dummy post-Sum hashing must not alter computed HMAC")
+
+	// Empty and malformed inputs must return framing errors without panicking.
+	_, err = db.computeDecryptedHMAC(nil)
+	require.Error(t, err)
+
+	badFraming := bytes.Clone(validPlaintext)
+	badFraming[0] = 0xff
+	badFraming[1] = 0xff
+	badFraming[2] = 0xff
+	badFraming[3] = 0xff
+	_, err = db.computeDecryptedHMAC(badFraming)
+	require.Error(t, err)
 }
 
 func TestThreeDB(t *testing.T) {

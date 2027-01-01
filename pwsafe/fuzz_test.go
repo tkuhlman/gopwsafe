@@ -84,7 +84,7 @@ func fuzzRoundTrip(t *testing.T, r *Record, getter func(*Record) string, origina
 	// The marshal() method appends recordEndOfEntry.
 
 	newR := &Record{}
-	_, _, err = unmarshalRecord(data, newR)
+	_, err = unmarshalRecord(data, newR)
 	if err != nil {
 		// If the string is massive, we might hit size limits (though binary.Write handles int sizes).
 		// For general strings, it should work.
